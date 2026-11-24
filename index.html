@@ -1405,7 +1405,7 @@ SAC.mzml = (function () {
         var lo = RE_ISOW_LO.exec(head), hi = RE_ISOW_HI.exec(head);
         ss.isoCenter = +pc[1]; ss.isoWidth = (lo ? +lo[1] : 0) + (hi ? +hi[1] : 0);
       }
-      ss.add(rt, mz, it, cem ? +cem[1] : null, absOff + a, b - a, pc ? +pc[1] : null);
+      ss.add(rt, mz, it, cem ? +cem[1] : null, absOff + a, b - a, pc ? +pc[1] + (neg ? NEG_SHIFT : 0) : null);
     }
 
     function handleChrom(buf, a, b) {
@@ -4695,6 +4695,15 @@ SAC.search = (function () {
    low-mass region often sits tens of ppm low), so it is calibrated on its own
    using ions every muropeptide produces: the HexNAc oxonium ions and each
    precursor's loss of GlcNAc.
+
+   Data-dependent MS/MS (DDA, as on a Thermo Orbitrap) isolates one
+   precursor per scan, so there is no elution profile to correlate: a
+   feature's spectra are the scans whose recorded precursor m/z is one of its
+   ions (any charge state, any of the first isotopes) while it elutes, and a
+   fragment counts when it is present in at least half of them, above 0.2% of
+   each scan's base peak. Everything else (chance level, shifted controls,
+   calibration, isomer calls) works the same way through the same window,
+   trace and judge.
    ========================================================================== */
 SAC.msms = (function () {
   'use strict';
@@ -4711,10 +4720,42 @@ SAC.msms = (function () {
     this.ms1 = det.set; this.T = det.T; this.ms2 = run.functions[run.roles.ms2];
     this.opt = opt || {};
     this.model = null;
-    if (this.ms2) this.noise = FT.scanNoise(this.ms2);
+    /* data-dependent MS/MS: each scan fragments one isolated precursor */
+    this.dda = !!(this.ms2 && this.ms2.dda && this.ms2.prec);
+    if (this.ms2) this.noise = this.dda ? ddaFloor(this.ms2) : FT.scanNoise(this.ms2);
   }
+  /* DDA: a fragment counts above 0.2% of its scan's base peak (vendor
+     centroids carry no noise floor to measure) */
+  function ddaFloor(set) {
+    var f = new Float64Array(set.n);
+    for (var s = 0; s < set.n; s++) f[s] = Math.max(1e-9, 0.002 * set.bpc[s]);
+    return f;
+  }
+  /* DDA: the scans that isolated one of this feature's ions while it eluted */
+  Ctx.prototype.windowDda = function (F) {
+    var set2 = this.ms2, pad = Math.max(0.05, 0.5 * (F.fwhm || 0.1));
+    var lo = Math.min(F.rtL === undefined ? F.rt : F.rtL, F.rt - 0.1) - pad, hi = Math.max(F.rtR === undefined ? F.rt : F.rtR, F.rt + 0.1) + pad;
+    var a = U.lowerBound(set2.rt, lo), b = U.upperBound(set2.rt, hi) - 1;
+    var ions = [];
+    (F.envs || []).forEach(function (e) { for (var k = 0; k < 4; k++) ions.push(e.mz + k * 1.003355 / e.z); });
+    F.charges.forEach(function (z) { for (var k = 0; k < 4; k++) ions.push((F.mass + z * PROTON) / z + k * 1.003355 / z); });
+    var scans = [], apex = -1, dBest = Infinity;
+    for (var i = a; i <= b; i++) {
+      var pm = set2.prec[i];
+      if (!(pm > 0)) continue;
+      for (var j = 0; j < ions.length; j++) {
+        if (Math.abs(pm - ions[j]) <= Math.max(0.01, ions[j] * 15e-6)) {
+          var d = Math.abs(set2.rt[i] - F.rt);
+          if (d < dBest) { dBest = d; apex = scans.length; }
+          scans.push(i); break;
+        }
+      }
+    }
+    return { dda: true, scans: scans, a: 0, b: scans.length - 1, apex: apex, prec: null };
+  };
   /* MS2 scan range for a feature, padded by half a peak width */
   Ctx.prototype.window = function (F) {
+    if (this.dda) return this.windowDda(F);
     /* the apex region: one and a half peak widths either side, inside the
        peak's own bounds -- far enough to see a rise and a fall, near enough
        that a neighbour's ions do not dominate the correlation */
@@ -4741,6 +4782,18 @@ SAC.msms = (function () {
   };
   /* trace of one ion over a window: the most intense centroid within tolerance per scan */
   Ctx.prototype.trace = function (w, mz, ppm) {
+    if (w.dda) {
+      var s2 = this.ms2, sc = w.scans, m = sc.length, yy = new Float64Array(m), sM = 0, sW = 0, nZ = 0, tp = 0, tI = -1;
+      for (var q = 0; q < m; q++) {
+        var si = sc[q], cc = this.raw(mz, s2.rt[si]), tl = cc * ppm * 1e-6;
+        var kk = SAC.mzml.peakIn(s2, si, cc - tl, cc + tl);
+        if (kk < 0 || s2.int[kk] < this.noise[si]) continue;
+        var vv = s2.int[kk];
+        yy[q] = vv; sM += s2.mz[kk] * vv; sW += vv; nZ++;
+        if (vv > tp) { tp = vv; tI = si; }
+      }
+      return { y: yy, n: nZ, sum: sW, top: tp, topScan: tI, mzObs: sW > 0 ? sM / sW : null };
+    }
     var set2 = this.ms2, n = w.b - w.a + 1, y = new Float64Array(n), sm = 0, sw = 0, nz = 0, top = 0, ti = -1;
     for (var i = w.a; i <= w.b; i++) {
       var c = this.raw(mz, set2.rt[i]), tol = c * ppm * 1e-6;
@@ -4754,6 +4807,13 @@ SAC.msms = (function () {
   };
   /* judge one ion against the precursor profile */
   Ctx.prototype.judge = function (w, tr) {
+    if (w.dda) {
+      /* present in at least half of the precursor's own scans; r is that share */
+      var ns = w.scans.length;
+      if (!ns || !tr.n) return { ok: false, r: 0 };
+      var frac = tr.n / ns;
+      return { ok: tr.n >= (ns <= 2 ? 1 : Math.ceil(0.5 * ns)) && tr.top >= 3 * this.noise[tr.topScan], r: frac, strong: frac >= 0.8 };
+    }
     if (tr.n < 3 || tr.top <= 0) return { ok: false, r: 0 };
     var y = tr.y;
     /* weak ions (a pool's fragments) miss scans; a three-point smoothing
@@ -4774,8 +4834,11 @@ SAC.msms = (function () {
     if (!ctx.ms2) return { ok: false, reason: 'no high-energy function' };
     opt = opt || {};
     var pts = [];
-    var cand = feats.filter(function (F) { return !F.lone && !F.parent && F.nIso >= 3 && (F.charges.length >= 2 || F.charges[0] >= 2); })
-                    .slice(0, 160);
+    /* (DDA: singly charged ions are fragmented too, and only ions that were
+       isolated have spectra) */
+    var cand = feats.filter(function (F) { return !F.lone && !F.parent && F.nIso >= 3 && (ctx.dda || F.charges.length >= 2 || F.charges[0] >= 2); });
+    if (ctx.dda) cand = cand.filter(function (F) { return ctx.window(F).scans.length > 0; });
+    cand = cand.slice(0, 160);
     /* a run calibrated on a few metabolites: their own ions (and a
        nucleotide's loss of UDP) calibrate this channel too, together with the
        multiply charged features inside the m/z range they cover -- beyond it
@@ -4796,8 +4859,8 @@ SAC.msms = (function () {
       });
       ions.forEach(function (m) {
         var tr = ctx.trace(w, m, 120);
-        if (tr.n < 3 || !tr.mzObs) return;
-        var r = U.pearson(tr.y, w.prec, tr.y.length);
+        if (tr.n < (ctx.dda ? 1 : 3) || !tr.mzObs) return;
+        var r = ctx.dda ? (ctx.judge(w, tr).ok ? 1 : 0) : U.pearson(tr.y, w.prec, tr.y.length);
         if (r < 0.85) return;
         if (tr.top < 5 * ctx.noise[tr.topScan]) return;
         pts.push({ mz: tr.mzObs, err: (tr.mzObs - m) / m * 1e6, w: Math.log10(tr.top), rt: F.rt, fid: fi + ':' + m.toFixed(3) });
@@ -4820,6 +4883,7 @@ SAC.msms = (function () {
   function generic(ctx, F) {
     if (!ctx.ms2) return null;
     var w = ctx.window(F), tol = ctx.opt.ppm2 || 20, best = { oxo: null, y: null };
+    if (w.dda && !w.scans.length) return { oxo: null, y: null, nuc: null, ll: 0, noSpectra: true };
     var deac = false;
     [OXO[0], OXO_DEAC[0], OXO_X].forEach(function (m, i) {
       var tr = ctx.trace(w, m, tol), j = ctx.judge(w, tr);
@@ -4897,6 +4961,7 @@ SAC.msms = (function () {
      drawn at random from the fragment range finds an ion that rises and falls
      with the precursor */
   function chanceRate(ctx, F, w, tol) {
+    if (w.dda && !w.scans.length) return 0.5 / 121;
     var seed = (F.id * 7919 + 17) >>> 0, hits = 0, N = 120;
     for (var k = 0; k < N; k++) {
       seed = (seed * 1103515245 + 12345) >>> 0;
@@ -4912,6 +4977,7 @@ SAC.msms = (function () {
      by the decoy shift, so it keeps every fragment that does not contain that
      residue -- the way a near-miss composition would -- and loses the rest. */
   function candidateLL(ctx, F, w, rate, text, reduced, shift, tol) {
+    if (w.dda && !w.scans.length) return { ll: 0, n: 0, tested: 0 };
     var nUnits = (text.match(/=/g) || []).length + 1;
     var fr = fragsFor(text, reduced, nUnits, Math.max.apply(null, F.charges));
     if (!fr) return { ll: 0, n: 0, tested: 0 };
@@ -4978,6 +5044,8 @@ SAC.msms = (function () {
     if (!ctx.ms2) return null;
     var tol = opt.ppm2 || ctx.opt.ppm2 || 20;
     var w = ctx.window(F);
+    /* DDA: a species the instrument never isolated has no MS/MS */
+    if (w.dda && !w.scans.length) return null;
     var maxZ = Math.max.apply(null, F.charges);
     var nUnits = (isomers[0].match(/=/g) || []).length + 1;
     var sets = [];
@@ -4987,7 +5055,7 @@ SAC.msms = (function () {
     });
     if (!sets.length) return null;
     var main = score(ctx, w, sets[0].frags, tol);
-    var res = { n: main.n, nTested: main.nTested, chance: main.chance, p: main.p,
+    var res = { n: main.n, nTested: main.nTested, chance: main.chance, p: main.p, ddaScans: w.dda ? w.scans.length : null,
                 supported: main.n >= 3 && main.p < 0.01,
                 ions: main.found.slice().sort(function (a, b) { return b.top - a.top; }).slice(0, 60).map(function (x) {
                   return { mz: x.f.mz, z: x.f.z, label: x.f.label, type: x.f.type, r: x.r, top: x.top,
@@ -5035,9 +5103,32 @@ SAC.msms = (function () {
     var ck = F.id + ':' + F.rt + ':' + (minR || 0.7);
     ctx._spec = ctx._spec || {};
     if (ctx._spec[ck]) return ctx._spec[ck];
-    var res0 = spectrumRaw(ctx, F, minR);
+    var res0 = ctx.dda ? spectrumDda(ctx, F, minR) : spectrumRaw(ctx, F, minR);
     ctx._spec[ck] = res0;
     return res0;
+  }
+  /* DDA: the precursor's own scans merged (peaks within 20 ppm), each peak
+     with the share of those scans it appears in */
+  function spectrumDda(ctx, F, minR) {
+    var w = ctx.window(F), set2 = ctx.ms2, sc = w.scans, nW = sc.length;
+    if (!nW) return null;
+    var pk = [];
+    sc.forEach(function (i, q) {
+      for (var k = set2.start[i]; k < set2.start[i + 1]; k++) if (set2.int[k] >= ctx.noise[i]) pk.push([set2.mz[k], set2.int[k], q]);
+    });
+    pk.sort(function (a, b) { return a[0] - b[0]; });
+    var cl = [], top = 0;
+    pk.forEach(function (x) {
+      var c = cl[cl.length - 1];
+      if (!c || (x[0] - c.last) / x[0] * 1e6 >= 20) { c = { s: 0, smz: 0, seen: {}, ns: 0, last: x[0] }; cl.push(c); }
+      c.s += x[1]; c.smz += x[0] * x[1]; c.last = x[0];
+      if (!c.seen[x[2]]) { c.seen[x[2]] = 1; c.ns++; }
+      if (c.s > top) top = c.s;
+    });
+    var res = cl.filter(function (c) { return c.s >= top * 0.002; }).map(function (c) { return { mz: c.smz / c.s, i: c.s, r: c.ns / nW }; });
+    var model = ctx.model;
+    if (model && model.ok) res.forEach(function (q) { q.mzCal = S.correctMz(model, q.mz, F.rt); });
+    return { peaks: res, top: top, scans: nW, minR: minR || 0.7, dda: true };
   }
   function spectrumRaw(ctx, F, minR) {
     var w = ctx.window(F), set2 = ctx.ms2, nW = w.b - w.a + 1;
@@ -6887,13 +6978,12 @@ SAC.pipeline = (function () {
 
     /* 5. high-energy calibration and feature-level evidence */
     var mctx = null, M2 = null;
-    /* fragments are used as MS^E: every ion fragmented together, matched to its
-       precursor by eluting with it. Data-dependent MS/MS needs precursor
-       matching instead, which this version does not do, so such runs are
-       searched on MS1 evidence alone. */
+    /* MS^E fragments are matched to their precursor by eluting with it;
+       data-dependent MS/MS by the precursor m/z each scan isolated (see the
+       MS/MS module) */
     var ms2Set = run.roles.ms2 ? run.functions[run.roles.ms2] : null;
     var ms2Mode = !ms2Set ? null : (ms2Set.dda ? 'dda' : 'mse');
-    if (st.ms2 && ms2Set && ms2Mode === 'mse') {
+    if (st.ms2 && ms2Set && (ms2Mode === 'mse' || ms2Mode === 'dda')) {
       say('Calibrating the high-energy channel', 0.55);
       mctx = new MS.Ctx(run, det, { ppm2: st.ppm2 });
       var fewCal = M1.ok && (M1.source === 'metabolites' || M1.source === 'borrowed');
@@ -7434,7 +7524,7 @@ SAC.pipeline = (function () {
                  ms2: mctx ? EV.ms2(mctx, F, row.msms) : null,
                  uv: uvRes ? EV.uvSegment(uvRes, F, uvRes.lag || 0, ri) : null };
       if (row.msms) row.msms = { n: row.msms.n, tested: row.msms.nTested, chance: row.msms.chance, p: row.msms.p, supported: row.msms.supported,
-                                 call: row.msms.call || null };
+                                 call: row.msms.call || null, scans: row.msms.ddaScans === null || row.msms.ddaScans === undefined ? undefined : row.msms.ddaScans };
     });
     unident.slice(0, 60).forEach(function (u) {
       var F = feats[u.fid];
@@ -7521,6 +7611,8 @@ SAC.pipeline = (function () {
       polarity: run.polarity || 'positive', polarityForced: !!run.polarityForced, lock: lock, coarse: coarse, customBlocks: C.customList(),
       customErrors: reg.errors, chosenLibrary: chosenLib ? chosenLib.id : null, libraryType: profile.type || 'mature',
       precursors: SAC.metrics.precursors ? SAC.metrics.precursors(rows, precOnly) : null, poolHint: poolHint(), ms2Mode: ms2Mode, ms2Used: !!mctx,
+      /* DDA: how much of what was identified the instrument isolated at least once */
+      ddaCover: mctx && mctx.dda ? { n: rows.filter(function (r) { return r.msms; }).length, of: rows.length, pct: rows.reduce(function (a, r) { return a + (r.msms ? r.pct : 0); }, 0) } : null,
       rows: rows, unidentified: unident,
       cal1: calSummary(M1), cal2: M2 ? calSummary(M2) : null, calBoot: calBoot, poolCal: poolCal, rescued: rescued, tol: ctx.tol, sigma: ctx.sigma,
       fdr: { threshold: R.threshold, kept: R.kept, nTarget: R.nTarget, nDecoy: R.nDecoy,
@@ -8242,7 +8334,7 @@ SAC.evidence = (function () {
     var keep = peaks.filter(function (p, i) { return i < 80 || p.r >= 0.75; }).slice(0, 150);
     keep.sort(function (a, b) { return a.mz - b.mz; });
     return {
-      scans: sp.scans, top: Math.round(sp.top),
+      scans: sp.scans, top: Math.round(sp.top), dda: !!sp.dda,
       peaks: keep.map(function (p) { return [mzo(p.mzCal || p.mz), Math.round(p.i), Math.round(p.r * 100) / 100]; }),
       matched: ev ? ev.ions.map(function (x) {
         return { mz: mzo(x.mz), z: x.z, label: x.label, type: x.type, r: Math.round(x.r * 100) / 100, top: Math.round(x.top), dppm: x.dppm === null ? null : r1(x.dppm) };
@@ -24642,7 +24734,7 @@ var APP = (function () {
   var LABELS = { home: 'Home', analyse: 'Analyse', compare: 'Compare', structure: 'Structure', library: 'Library', guide: 'Guide' };
   var DEFAULT_SETTINGS = { profile: 'auto', reduction: 'auto', fdr: 0.01, maxOligomer: '', tol: 'auto', ms2: true, uv: true, rt0: '', rt1: '', focused: true, refs: true,
                            autoLibs: false, polarity: 'auto', mixPick: [], lipids: true };
-  var NAME = 'MuroSense', VERSION = '3.33';
+  var NAME = 'MuroSense', VERSION = '3.34';
 
   var A = {
     NAME: NAME, VERSION: VERSION, runs: [], current: null, view: 'home', views: {},
@@ -25738,7 +25830,7 @@ APP.views.analyse = (function () {
           sel('maxOligomer', [['', 'Auto'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'], ['6', '6'], ['8', '8']], 'Largest oligomer')),
         sel('tol', [['auto', 'Automatic (from calibration)'], ['5', '5 ppm'], ['10', '10 ppm'], ['20', '20 ppm']], 'Mass tolerance'),
         h('label', { class: 'field' }, h('span', null, 'Retention window (min, optional)'), h('div', { class: 'row', style: { 'flex-wrap': 'nowrap' } }, rt0, rt1)),
-        chk('ms2', 'Use MS/MS (MSᴱ high-energy) evidence'),
+        chk('ms2', 'Use MS/MS evidence (MSᴱ or DDA)'),
         chk('uv', 'Use the UV trace'),
         chk('focused', 'Focused second search', 'Matches still-unexplained features against the identified compositions and their direct relatives, with its own decoys and FDR.'),
         chk('lipids', 'Check for free carrier lipids', 'Looks among the unexplained features for the polyprenols, polyprenyl phosphates and diphosphates (C45–C60; undecaprenyl and decaprenyl), by mass and isotope pattern, with a chance level from shifted masses. They come with lipid or membrane extracts run to high organic solvent.'),
@@ -25780,7 +25872,8 @@ APP.views.analyse = (function () {
     info.appendChild(h('div', { class: 'row', style: { gap: '5px' } },
       h('span', { class: 'chip accent', title: prof.name || '', style: { 'white-space': 'normal', 'max-width': '100%' } }, prof.short || R.profileId),
       h('span', { class: 'chip' }, { reduced: 'NaBH₄-reduced', none: 'not reduced', partial: 'partly reduced' }[R.reduction] || R.reduction),
-      R.ms2Mode === 'dda' ? h('span', { class: 'chip warn', title: 'Data-dependent MS/MS is not used; the run was searched on MS1 evidence alone, so fewer species pass the FDR.' }, 'DDA MS/MS not used') :
+      R.ms2Mode === 'dda' ? (R.ms2Used ? h('span', { class: 'chip', title: 'Data-dependent MS/MS: each species is backed by the MS/MS scans that isolated its own ions' + (R.ddaCover ? ' (' + R.ddaCover.n + ' of ' + R.ddaCover.of + ' species, ' + UI.pct(R.ddaCover.pct, 1) + '% of the identified signal, were isolated at least once)' : '') + '.' }, 'DDA MS/MS used') :
+        h('span', { class: 'chip warn', title: 'MS/MS was not used (switched off, or analysed before version 3.34, which first reads data-dependent MS/MS); the run was searched on MS1 evidence alone. Re-analyse to use it.' }, 'DDA MS/MS not used')) :
         (!R.ms2Used ? h('span', { class: 'chip warn', title: 'No fragment evidence was used, so far fewer species pass a strict FDR; a 5% FDR is a reasonable screen for MS1-only data.' }, 'MS1 only') : h('span', { class: 'chip' }, 'MSᴱ used')),
       R.uv ? h('span', { class: 'chip uv' }, 'UV ' + Math.round(R.uv.wl || 205) + ' nm') : null,
       R.polarity === 'negative' ? h('span', { class: 'chip', title: 'Negative ions: analysed on the positive-ion m/z scale and shown at their own m/z' }, 'negative ions') : null,
@@ -25903,7 +25996,7 @@ APP.views.analyse = (function () {
     var fileIn = h('input', { type: 'file', accept: '.mzML,.mzml,.json,.gz,.murosense', multiple: true, hidden: true, onchange: function () { A.addFiles(fileIn.files); fileIn.value = ''; } });
     var drop = h('div', { class: 'drop', style: { 'max-width': '560px' } },
       h('h3', null, 'Drop mzML files here'),
-      h('p', { class: 'muted' }, 'Centroided mzML converted with msConvert. Waters MSᴱ fragments are used as evidence; other files are searched on MS1 alone. Nothing is uploaded.'),
+      h('p', { class: 'muted' }, 'Centroided mzML converted with msConvert. MS/MS is used as evidence, from Waters MSᴱ or data-dependent scans (a Thermo Orbitrap, say). Nothing is uploaded.'),
       h('div', { class: 'home-actions' },
         h('button', { class: 'btn primary', onclick: function () { fileIn.click(); } }, UI.icon('upload'), 'Choose files'),
         h('button', { class: 'btn', onclick: A.loadExample }, 'Open the example')), fileIn);
@@ -26199,7 +26292,7 @@ APP.views.analyse = (function () {
       h('div', { class: 'nowrap' }, h('span', { class: 'ev-dots', title: 'Muropeptide fragmentation signature: GlcNAc loss, GlcNAc oxonium ion' },
           h('i', { class: sig.y ? 'on' : '' }), h('i', { class: sig.oxo ? 'on' : '' })), ' ',
         h('b', null, r.q < 0.001 ? 'q < 0.1%' : 'q ' + UI.pct(r.q * 100, 1) + '%')),
-      h('div', { class: 'muted tiny nowrap', title: 'MS/MS: predicted fragments of this structure found co-eluting in the high-energy channel, out of those tested, and the chance of matching that many by accident' },
+      h('div', { class: 'muted tiny nowrap', title: 'MS/MS: predicted fragments of this structure found co-eluting in the high-energy channel (MSᴱ) or in the scans that isolated it (DDA), out of those tested, and the chance of matching that many by accident' },
         msms.tested ? 'MS/MS ' + msms.n + '/' + msms.tested + (msms.p < 0.01 ? ', p ' + UI.sci(msms.p) : '') : 'no MS/MS'));
     return h('tr', { tabindex: 0, 'data-idx': r.idx,
       onclick: function () { APP.drawer.openRow(run, r); },
@@ -26887,7 +26980,7 @@ APP.tabs = (function () {
     else cards.push(card('m/z calibration', [h('p', { class: 'callout warn' }, 'The run could not be calibrated (' + (c1.reason || 'too few confident anchors') + '); masses were searched uncorrected with a wide tolerance.')]));
     if (c2) {
       var pts2 = (c2.points || []).map(function (p) { return [p[0], p[2]]; });
-      cards.push(card('High-energy (MSᴱ) calibration', [
+      cards.push(card(R.ms2Mode === 'dda' ? 'MS/MS (DDA) calibration' : 'High-energy (MSᴱ) calibration', [
         pts2.length ? UI.plot.scatter({ width: 520, height: 190, groups: [{ pts: (c2.points || []).map(function (p) { return [p[0], p[1]]; }), color: '--faint', label: 'before', r: 2 }, { pts: pts2, color: '--mur', label: 'after', r: 2 }], hlines: [{ y: 0 }], xlabel: 'm/z', ylabel: 'error, ppm' }) : null,
         h('p', { class: 'note' }, c2.ok ? 'Fragment m/z corrected on ' + (c1.source === 'metabolites' || c1.source === 'borrowed' ? 'the calibrants’ own ions surviving in the high-energy channel (and a nucleotide’s loss of UDP), with a straight line: ' : 'oxonium and sugar-loss ions of identified features: ') + UI.fx(c2.rmsBefore, 1) + ' → ' + UI.fx(c2.rmsAfter, 1) + ' ppm r.m.s. (' + (c2.nIons || c2.points && c2.points.length || 0) + ' ions).' :
           'Not calibrated (' + (c2.reason || 'too few ions') + '); fragments were matched with a wide tolerance.')]));
@@ -27021,7 +27114,7 @@ APP.tabs = (function () {
        c1.ok && c1.source === 'borrowed' ? 'The m/z axis was corrected with the calibration curve of ' + c1.borrowedFrom + ' from the same session, re-levelled (' + UI.signed(c1.offset, 1) + ' ppm) on ' + c1.nMol + ' calibrants found in this run, and features were matched within ±' + UI.fx(R.tol, 1) + ' ppm. ' :
        c1.ok && c1.source === 'lock' ? 'The m/z axis was corrected with the lock-spray reference ion (' + (R.lock && R.lock.ion ? R.lock.ion : 'lock mass') + '; offset and retention-time drift), and features were matched within ±' + UI.fx(R.tol, 1) + ' ppm. ' :
        c1.ok ? 'The m/z axis was recalibrated on the run itself using ' + (c1.points ? c1.points.length : '') + ' ions of confidently matched species (error ' + UI.fx(c1.rmsBefore, 1) + ' → ' + UI.fx(c1.rmsAfter, 1) + ' ppm r.m.s.), and features were matched within ±' + UI.fx(R.tol, 1) + ' ppm. ' : 'Masses were matched without recalibration. ') +
-      'Each match was scored on mass error, isotope pattern, charge-state and elution consistency' + (R.ms2Used ? ', and MSᴱ fragment evidence (GlcNAc oxonium and loss ions, and structure-specific fragments co-eluting with the precursor)' : '') +
+      'Each match was scored on mass error, isotope pattern, charge-state and elution consistency' + (R.ms2Used ? (R.ms2Mode === 'dda' ? ', and data-dependent MS/MS evidence (GlcNAc oxonium and loss ions, and structure-specific fragments, in the MS/MS scans that isolated the species’ own ions; a fragment counted when present in at least half of them)' : ', and MSᴱ fragment evidence (GlcNAc oxonium and loss ions, and structure-specific fragments co-eluting with the precursor)') : '') +
       '; confidence was controlled by target-decoy competition against the search space shifted by ±7 and ±13 Da (Elias & Gygi, 2007), keeping species at q ≤ ' + UI.pct((st.fdr || 0.01) * 100, 0) + '%' +
       (R.focused ? ', followed by a focused search of compositions related to those identified, with its own decoys and the same FDR' : '') + '. ' +
       (R.rescued ? 'Every expected ion of the pool (each charge state with its M+1, and common adducts) was also extracted directly, at the target and alike at the decoy masses, so that ions too weak for untargeted feature detection could be scored. ' : '') +
@@ -27361,10 +27454,11 @@ APP.drawer = (function () {
     if (ip.svg) body.appendChild(sec('Isotopes', ip.svg, (ip.z ? ip.z + '+ envelope · ' : '') + (ip.sim !== null ? 'cosine similarity ' + ip.sim.toFixed(4) : '')));
     var m2 = ev.ms2;
     if (m2) {
-      var txt = m2.tested ? m2.n + ' of ' + m2.tested + ' predicted fragments co-elute with the peak (' + UI.fx(m2.chance, 1) + ' expected by chance, p = ' + UI.sci(m2.p) + ')' : 'No fragments could be tested.';
+      var txt = m2.tested ? m2.n + ' of ' + m2.tested + ' predicted fragments ' + (m2.dda ? 'are in the ' + UI.plural(m2.scans, 'MS/MS scan', 'MS/MS scans') + ' that isolated this species' : 'co-elute with the peak') + ' (' + UI.fx(m2.chance, 1) + ' expected by chance, p = ' + UI.sci(m2.p) + ')' : 'No fragments could be tested.';
       var ions = (m2.matched || []).slice(0, 24);
-      body.appendChild(sec('MS/MS (high-energy channel)', [
-        ms2Plot(ev), h('p', { class: 'note' }, txt + '. Peaks in colour are assigned; grey peaks co-elute with the precursor (r ≥ 0.75); pale peaks belong to something else eluting at the same time.'),
+      body.appendChild(sec(m2.dda ? 'MS/MS (data-dependent scans)' : 'MS/MS (high-energy channel)', [
+        ms2Plot(ev), h('p', { class: 'note' }, txt + (m2.dda ? '. The scans are merged. Peaks in colour are assigned; grey peaks are in at least three in four of the scans (r is that share); pale peaks are in fewer, or came with a co-isolated ion.' :
+          '. Peaks in colour are assigned; grey peaks co-elute with the precursor (r ≥ 0.75); pale peaks belong to something else eluting at the same time.')),
         ions.length ? h('div', { class: 'tbl-wrap' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', null, 'Ion'), h('th', { class: 'num' }, 'm/z'), h('th', null, 'z'), h('th', { class: 'num' }, 'Δppm'), h('th', { class: 'num' }, 'r'))),
           h('tbody', null, ions.map(function (x) {
             return h('tr', null, h('td', { class: 'small' }, x.label), h('td', { class: 'num' }, UI.fx(x.mz, 4)), h('td', null, String(x.z)), h('td', { class: 'num' }, x.dppm === null ? '–' : UI.signed(x.dppm, 1)), h('td', { class: 'num' }, UI.fx(x.r, 2)));
@@ -27445,7 +27539,7 @@ APP.drawer = (function () {
     var x = xicPlot(ev); if (x) body.appendChild(sec('Elution', x));
     var uu = uvPlot(ev); if (uu) body.appendChild(sec('UV', uu));
     var ip = isoPlot(ev); if (ip.svg) body.appendChild(sec('Isotopes', ip.svg, 'expected from an average muropeptide composition'));
-    if (ev.ms2) body.appendChild(sec('High-energy spectrum over the peak', [ms2Plot(ev), h('p', { class: 'note' }, 'Grey peaks co-elute with this feature (r ≥ 0.75).')]));
+    if (ev.ms2) body.appendChild(sec(ev.ms2.dda ? 'MS/MS of this feature (data-dependent scans, merged)' : 'High-energy spectrum over the peak', [ms2Plot(ev), h('p', { class: 'note' }, ev.ms2.dda ? 'Grey peaks are in at least three in four of the scans that isolated this feature.' : 'Grey peaks co-elute with this feature (r ≥ 0.75).')]));
     if (!ev.xic) body.appendChild(h('p', { class: 'note' }, 'Plots are kept for the 60 largest unexplained features only.'));
     openPanel();
   }
@@ -27735,7 +27829,7 @@ APP.bundle = (function () {
       'In each run, isotope envelopes were detected in the low-energy MS channel and assembled into molecular features across charge states and adducts; the m/z axis was recalibrated on confidently matched species of the run itself; ' +
       'and features were matched against a combinatorial search space of the ' + and(chems) + ' peptidoglycan chemistr' + (chems.length > 1 ? 'ies' : 'y') + ' ' + redTxt +
       ' (monomers and dimers from the chemistry’s rules, and larger oligomers built from the units observed in each run' + (refs ? ', with curated literature structures searched alongside' : '') + '). ' +
-      'Each match was scored on mass error, isotope pattern, charge-state and elution consistency' + (ms2 ? (ms2 < runs.length ? ' and, where a high-energy (MSᴱ) channel was recorded, ' : ' and ') + 'MSᴱ fragment evidence (GlcNAc oxonium and loss ions, and structure-specific fragments co-eluting with the precursor)' : '') +
+      'Each match was scored on mass error, isotope pattern, charge-state and elution consistency' + (ms2 ? (ms2 < runs.length ? ' and, where MS/MS was recorded, ' : ' and ') + 'fragment evidence (GlcNAc oxonium and loss ions, and structure-specific fragments: co-eluting with the precursor in MSᴱ data, in the scans that isolated its own ions in data-dependent data)' : '') +
       '; species were accepted at a false discovery rate of ' + fdrs.join(' or ') + ', estimated by target–decoy competition against the search space shifted by ±7 and ±13 Da (Elias & Gygi, 2007)' +
       (focused ? ', followed by a focused search of compositions related to those identified, with its own decoys and the same FDR' : '') + '. ' +
       'Relative abundances were calculated from MS feature areas (all charge states and adducts)' + (wl ? (uv.length < runs.length ? ' and, where recorded, ' : ' and ') + 'from the UV trace at ' + wl + ' nm after asymmetric least-squares baseline correction (Eilers & Boelens, 2005), apportioned between species by fitting their MS elution profiles' : '') +
@@ -33357,7 +33451,7 @@ APP.views.guide = (function () {
 
     body.appendChild(sec('start', 'Start here', [
       ol([
-        ['Convert the raw file to ', h('b', null, 'centroided mzML'), ' with ProteoWizard msConvert (peak picking on, vendor centroiding where available). Waters MSᴱ files keep their low- and high-energy functions; a UV channel recorded in the same file is read too.'],
+        ['Convert the raw file to ', h('b', null, 'centroided mzML'), ' with ProteoWizard msConvert (peak picking on, vendor centroiding where available). Waters MSᴱ files keep their low- and high-energy functions; data-dependent MS/MS (a Thermo Orbitrap, say) keeps each scan’s precursor m/z; a UV channel recorded in the same file is read too.'],
         ['On the home screen, choose one or more mzML files, or drop them anywhere on the page. They queue up and are analysed one after another. Leave the settings on Automatic the first time: MuroSense works out the chemistry, the reducing-end state and the mass tolerance from the run itself.'],
         ['Read the summary on the left of ', h('b', null, 'Analyse'), ', then the ', h('b', null, 'Species'), ' table under the chromatogram. Click any row for its evidence: structure, isotopes, elution, MS/MS fragments and UV.'],
         ['Use ', h('b', null, 'Profile'), ' for the peptidoglycan metrics, ', h('b', null, 'Unexplained'), ' for what is left over, and ', h('b', null, 'Excel'), ' or ', h('b', null, 'Save analysis'), ' to keep the result.'],
@@ -33398,7 +33492,7 @@ APP.views.guide = (function () {
         [h('b', null, 'Recurring fragment ions. '), 'High-energy ions that co-elute with many unexplained features but seldom with identified ones are listed; a new building block usually brings an ion of its own.'],
         [h('b', null, 'Laboratory contaminants. '), 'Small unexplained ions (one or two charges, up to 2.5 kDa) are compared with common contaminants from lab ware, solvents and buffers: polymer series (PEG, PPG, silicones, nylon, sodium formate clusters) recognised by three or more members one repeat unit apart, as protonated, ammonium, sodium or potassium ions; and single compounds (phthalates, oleamide and erucamide, Irganox, CHAPS, Tris, triethylamine, quaternary ammonium ions, leucine enkephalin) by mass alone. Features that fragment like a muropeptide are never counted. They are listed apart in Unexplained, summed in Quality, and a repeated mass difference that is a polymer repeat unit is named as such.'],
         [h('b', null, 'Reference structures. '), 'Unless switched off, the part of the curated reference list that goes with the chosen chemistry is searched too, exactly as written. Identified species with a reference composition carry its literature name.'],
-        [h('b', null, 'MS/MS. '), 'In MSᴱ data, a fragment belongs to a precursor when its intensity rises and falls with it. Structure-specific fragments enter the score wherever they could change the outcome, and always for the run’s most intense species, whose masses and isotopes a saturating detector can distort. For each species, MuroSense predicts its fragments and counts how many co-elute; where several arrangements share a formula, fragments unique to each decide between them when they can.'],
+        [h('b', null, 'MS/MS. '), 'In MSᴱ data, a fragment belongs to a precursor when its intensity rises and falls with it. In data-dependent (DDA) data, a species’ spectra are the scans that isolated one of its own ions while it eluted, and a fragment counts when it is in at least half of them; a species the instrument never isolated rests on MS1 evidence. Structure-specific fragments enter the score wherever they could change the outcome, and always for the run’s most intense species, whose masses and isotopes a saturating detector can distort. For each species, MuroSense predicts its fragments and counts how many co-elute; where several arrangements share a formula, fragments unique to each decide between them when they can.'],
         [h('b', null, 'UV. '), 'The 204–205 nm trace is baseline-corrected, aligned to the MS (the UV detector comes first) and fitted as the sum of every species’ MS elution profile, which gives each species its own UV area. Sharp negative swings (the injection front) are lifted to their surroundings before the baseline is fitted, so they cannot pull it down; the injection peak is kept out of the UV window, but a peak that is a major identified species never counts as the injection peak.'],
         [h('b', null, 'Profile. '), 'Abundances become the classical metrics: oligomer distribution, cross-linkage, anhydro ends and chain length, stem types and modifications.']])]));
 
@@ -33571,7 +33665,7 @@ APP.views.guide = (function () {
         'Separate species the chromatography does not separate: co-eluting isomers share one feature.',
         'Identify chemistry outside the chosen space. The Unexplained tab and the Resolve tool are there for that; an unexpected modification shows up as a recurring mass difference from identified species.',
         'Correct for ionisation. MS percentages are relative signal, not moles; use the UV columns, or calibrate with standards, for amounts.',
-        'Use data-dependent (DDA) MS/MS. Fragments are used the MSᴱ way, matched to precursors by co-elution; a DDA run is searched on MS1 evidence alone. Without fragment evidence far fewer species pass a strict FDR -- on the example run with its MSᴱ channel switched off, 11 at 1% and 215 at 5%, against 130 at 1% with it. A 5% FDR is a reasonable screen for MS1-only data.',
+        'Give MS/MS evidence to a species a data-dependent run never isolated: it rests on MS1 evidence alone. Without fragment evidence far fewer species pass a strict FDR on MSᴱ data -- on the example run with its MSᴱ channel switched off, 11 at 1% and 215 at 5%, against 130 at 1% with it. A 5% FDR is a reasonable screen for MS1-only data.',
         'Read profile-mode mzML well. Centroid in msConvert first.',
         'Name an unknown with certainty. Formula suggestions above about 2 kDa, and open-search places when several residues give the same fragments, are candidates to check.',
         'Prove a precursor from reference spectra: the UMP, UDP and uracil marker ions are computed from formulas.',
@@ -33600,7 +33694,7 @@ APP.views.guide = (function () {
         gl('Largest oligomer', 'The most stems one species may hold: 2 for dimers, 3 for trimers, and so on. Auto uses the chemistry’s own limit.'),
         gl('Mass tolerance', 'How far a measured mass may lie from the computed one. Automatic sets it from the spread left after calibration; 5, 10 or 20 ppm fixes it.'),
         gl('Retention window', 'Only this stretch of the run, from start to end in minutes, is searched; left empty, the whole run is. Useful to leave out the wash at the end.'),
-        gl('Use MS/MS (MSᴱ high-energy) evidence', 'Fragments in the high-energy scans support each identification and can tell arrangements apart. Off, only the intact masses (MS1) are used.'),
+        gl('Use MS/MS evidence (MSᴱ or DDA)', 'Fragments in the high-energy (MSᴱ) or data-dependent scans support each identification and can tell arrangements apart. Off, only the intact masses (MS1) are used.'),
         gl('Use the UV trace', 'The UV channel is integrated and shared out between the species (see MS and UV abundances). Off, abundances come from MS alone.'),
         gl('Focused second search', 'Matches still-unexplained features against the identified compositions and their direct relatives, with its own decoys and FDR. Species found this way are tagged focused.'),
         gl('Also search the curated reference structures', 'Adds the literature muropeptides of the curated reference list that go with the chemistry, searched exactly as written.')]),
@@ -33613,7 +33707,7 @@ APP.views.guide = (function () {
         gl('High-energy TIC', 'The total ion current of the MSᴱ high-energy scans (dashed), where the fragments are.'),
         gl('UV background', 'The smooth background fitted under the UV peaks (dotted): the unresolved hump and the baseline drift. It is not counted in any species’ UV area.'),
         gl('Axis 2×10⁵, 2 (×10⁵), 2.0E5, 200k', 'The menu beside PNG on the chromatogram: how large intensities are written on the axes of every plot (chromatogram, elution, UV, MS/MS, Compare) and of saved figures. One power of ten serves a whole axis; axes below 10⁴ keep plain numbers.'),
-        gl('MSᴱ used, MS1 only', 'Whether fragment evidence was used for this run. With MS1 only, far fewer species pass a strict FDR; 5% is a reasonable screen for such data.'),
+        gl('MSᴱ used, DDA MS/MS used, MS1 only', 'Whether fragment evidence was used for this run, and from which kind of scans. With MS1 only, far fewer species pass a strict FDR; 5% is a reasonable screen for such data.'),
         gl('MS/MS-supported', 'Above the Species table: shows only species whose fragments in the high-energy scans support the structure (p < 0.01).')]),
       gh('Tags in the Species table'),
       li([
@@ -33632,7 +33726,7 @@ APP.views.guide = (function () {
       li([
         gl('Large m/z offset', 'Shown only when the file’s masses were all far off: how big the offset was and how it was found.'),
         gl('m/z calibration', 'The mass error of the calibrant ions before (grey) and after (colour) correction, against m/z.'),
-        gl('High-energy (MSᴱ) calibration', 'The same for the fragment scans, which are corrected separately.'),
+        gl('High-energy (MSᴱ) or MS/MS calibration', 'The same for the fragment scans, which are corrected separately.'),
         gl('Chemistry tried', 'Each chemistry Automatic compared. Net signal explained is the signal it explains minus what its own decoys explain, scaled to the best one (highlighted, and used); Features is how many features it matched.'),
         gl('Scores of targets and decoys', 'How well each feature’s best real match (target) and best decoy match score. Decoys are drawn at a quarter of their count (÷4, as four decoy copies are searched); the line is the score at which the estimated FDR reaches the chosen level.'),
         gl('UV trace', 'The correlation between the UV and MS traces at each delay (the peak is the UV delay), and how well the species’ MS profiles reproduce the UV (R²).'),
@@ -33861,7 +33955,7 @@ APP.views.home = (function () {
         h('div', null,
           h('div', { class: 'home-name' }, A.logo(), h('div', null, h('h1', null, 'Muro', h('span', null, 'Sense')), h('p', null, 'Muropeptide LC-MS, from mzML to peptidoglycan profile'))),
           h('p', { class: 'home-lead' },
-            'MuroSense finds the muropeptides in a run, scores every call against decoy structures, and backs it with isotopes, elution, MSᴱ fragments and UV. ' +
+            'MuroSense finds the muropeptides in a run, scores every call against decoy structures, and backs it with isotopes, elution, MS/MS fragments (MSᴱ or DDA) and UV. ' +
             'Then it turns them into a profile: oligomers, cross-linkage, chain ends, stems and modifications, from MS and from UV.'),
           h('div', { class: 'home-facts' },
             h('div', null, h('b', null, '1%'), h('span', null, 'false discovery rate, estimated')),
@@ -33877,7 +33971,7 @@ APP.views.home = (function () {
           tool('guide', 'Guide', 'How MuroSense reaches its answers, how to read them, and what it cannot do.', 'guide'))),
       h('footer', { class: 'home-foot' },
         h('span', null, 'Nothing is uploaded: files are read and analysed in this page.'),
-        h('span', null, 'Waters MSᴱ fragments are used as evidence; other data are searched on MS1.'))));
+        h('span', null, 'MS/MS is used as evidence, from Waters MSᴱ or data-dependent (DDA) scans.'))));
     A.on('runs', function () { if (A.view === 'home') renderSession(); });
     renderSession();
   }
